@@ -28,6 +28,9 @@ Results from the old stack are not used for comparisons any more.
   `scripts/graph_inject/run_matrix.sh`, W&B project **`Graph-Positional-Encoding-Exploration`** (not HRM-Graph),
   see [`wiki/pages/hrm-graph/graph-structure-injection.md`](wiki/pages/hrm-graph/graph-structure-injection.md). Smoke runs: W&B offline
   and an `out_root` under `graph_inject_bench`, so the queue does not skip real runs.
+- OSM spatial multi-hop QA (Paris POIs, `data/osm/`) as KGQA: analysis `notebooks/osm.ipynb`, helpers `scripts/osm/osm_kg.py`,
+  train/val/test build `scripts/osm/build_kgqa.py` -> `data/osm/kgqa` (checked by `scripts/osm/check_kgqa.py`), see
+  [`wiki/pages/hrm-graph/osm-spatial-kgqa.md`](wiki/pages/hrm-graph/osm-spatial-kgqa.md).
 - KG / graph pretraining corpus for Mimir (Wikidata, YAGO, KELM, T-REx, ... as data_io rows + triple stores with a
   fixed holdout): `scripts/kg_pretrain/run_all.sh`, data in `data/kg_pretrain/`, see
   [`wiki/pages/hrm-graph/kg-pretraining-corpus.md`](wiki/pages/hrm-graph/kg-pretraining-corpus.md).
@@ -82,6 +85,9 @@ Results from the old stack are not used for comparisons any more.
 - **W&B: every run goes to project `HRM-Graph`**. `wandb_group` names the experiment (graphqa, graphqa-fullbp,
   recursion-hyp, graphqa-hrm1b, ...), `job_type` is train or eval, bench runs use group `<experiment>-bench`.
   `wandb_tags` is also available. The old per-experiment projects (HRM-GraphQA-*, *-eval) are history.
+- **W&B for the Mimir graph benchmark** (`graph_bench/`: E0 eval, E1/E2 SFT, E3/E4 GRPO): project **`Mimir-Graph-RLVR`**,
+  never HRM-Graph (user's rule, 2026-11-03). Groups `mimir-bench-<arm>`; eval reports are uploaded by
+  `graph_bench/eval/log_wandb.py --watch`. The first smoke run (`smoke_grpo_graph`, `iyp11un6`) is still in HRM-Graph.
 - `lr_auto: false` keeps the old single-LR recipe. The new stack's default (`true`) divides the H/L LRs by
   their backward call counts.
 - Old → new keys: `resume_from` → `resume_checkpoint_path`; `compile_scope=step|block` →
@@ -164,7 +170,10 @@ bash scripts/graphs/run_graphqa_scaled.sh
 - Plain `python pretrain.py` runs fp32 on CUDA (no FSDP mixed precision without a process group) and fails in
   the FA2 kernel. Use `torchrun --nproc_per_node=1`.
 - Log every run to W&B: `all_config.yaml` and `train_metadata.yaml`, which eval needs, are only written with a
-  W&B run. Logged in as `m-ortega` (entity `m-ortega-p-le-l-onard-de-vinci`, host `forge.coreweave.com`).
+  W&B run. Logged in as `m-ortega` (entity `m-ortega-p-le-l-onard-de-vinci`). The W&B host is `https://api.forge.coreweave.com` (run links: `app.forge.coreweave.com`).
+  The default host depends on the wandb version (checked 2026-11-16): `.venv` (wandb 0.31.0) already defaults to it, so set no `WANDB_BASE_URL` there;
+  `/home/ucloud/miniforge3/bin/python` (wandb 0.30.0: `eval_vllm`, VeRL / GRPO) defaults to `api.wandb.ai`, where the login fails with 401, so queues
+  that use it must `export WANDB_BASE_URL=https://api.forge.coreweave.com` (as `graph_bench/rl/run_e5.sh` and `graph_bench/run_sft_v2.sh` do).
   Use `WANDB_MODE=offline` only without network, and never `disabled`.
 - Queue roots default to `/work/dfm/marius-ortega/dfm-hrm-graphs/<experiment>`. Old FlexAttention results stay
   in `/work/dfm/marius-ortega/<experiment>`. Pointing a queue there would skip runs as "already trained".
@@ -182,6 +191,12 @@ bash scripts/graphs/run_graphqa_scaled.sh
 - In-training validation (`data.validation_path`): every validation call restarts the val iterator, which moves to the
   next `epoch_N/` dir. Sample the val set with at least one epoch per validation call, and set `validation_batches`
   above its batch count, or alternate calls score a leftover fragment.
+- Host RAM: the container's cgroup limit is 128 GB (the host shows 1 TB), with no swap. One out-of-memory kill restarts the
+  container and every job in it (2026-11-02). Run CPU converters one at a time under
+  `bash scripts/graphs/mem_guard.sh <cap_GB> -- <cmd>`, and never load a whole large parquet table and then fork a pool.
+- DFM-Mimir HF checkpoints set `fix_mistral_regex: true`, so transformers / vLLM / VeRL tokenize differently from data_io and
+  the native engine. Load them through a `python -m graph_bench.eval.hf_view <snapshot> <out>` dir. Give vLLM token ids,
+  not text: text prompts get a second `<bos>`.
 - Pre-existing test failures, unrelated to graphs: `tests/test_gradient_skip.py` (2 failures; the config stub
   lacks `experiment_update_probe_interval`), tests that need `psutil` (handoff, `test_training_safety.py`), and
   `tests/test_hf_export_rope.py` (imports `eval_scheduler.runtime`, absent from this checkout).

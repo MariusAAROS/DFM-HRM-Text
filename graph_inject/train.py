@@ -15,6 +15,14 @@ Every epoch: greedy generation on val (eval_graphqa metrics). The best epoch by 
 earliest, as scripts/graphs/run_graphqa_hrm1b.sh) is evaluated on test. Outputs in <out_root>/<model>/<method>_s<seed>/
 (one out_root per dataset):
 config.yaml, eval_val_ep<N>.json, eval_test.json, best_trainable.pt (trainable params only).
+eval.test_last_epoch also evaluates the final epoch's weights on test (eval_test_last.json, selection-free);
+eval.save_every_epoch keeps every epoch's trainable params (trainable_ep<N>.pt).
+eval.native=false trains only (graph_bench SFT arms): trainable_ep<N>.pt every epoch, no generation; the merged model
+is evaluated with vLLM (graph_bench/merge_lora_hf.py, graph_bench/eval/eval_vllm.py).
+
+test_only=true skips training and runs the test stage of an interrupted run from its out_dir: best epoch from the
+eval_val_ep<N>.json files present (same rule), last epoch = the highest trainable_ep<N>.pt. wandb.id=<run id> resumes
+the original W&B run instead of starting a new one.
 """
 import json
 import math
@@ -43,11 +51,14 @@ CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs")
 
 
 def load_config(argv: list[str]):
-    cli = OmegaConf.from_dotlist(argv)
+    # dataset= / model= / method= name config files; taken out first so that model.<key>=... overrides (e.g.
+    # model.hf_dir) merge into the loaded model config instead of replacing the name with a dict
+    names = dict(a.split("=", 1) for a in argv if a.split("=", 1)[0] in ("dataset", "model", "method"))
+    cli = OmegaConf.from_dotlist([a for a in argv if a.split("=", 1)[0] not in names])
     cfg = OmegaConf.load(os.path.join(CONFIG_DIR, "base.yaml"))
-    cfg = OmegaConf.merge(cfg, OmegaConf.load(os.path.join(CONFIG_DIR, "datasets", f"{cli.pop('dataset', 'graphqa')}.yaml")))
-    cfg.model = OmegaConf.load(os.path.join(CONFIG_DIR, "models", f"{cli.pop('model')}.yaml"))
-    method_cfg = OmegaConf.load(os.path.join(CONFIG_DIR, "methods", f"{cli.pop('method')}.yaml"))
+    cfg = OmegaConf.merge(cfg, OmegaConf.load(os.path.join(CONFIG_DIR, "datasets", f"{names.get('dataset', 'graphqa')}.yaml")))
+    cfg.model = OmegaConf.load(os.path.join(CONFIG_DIR, "models", f"{names['model']}.yaml"))
+    method_cfg = OmegaConf.load(os.path.join(CONFIG_DIR, "methods", f"{names['method']}.yaml"))
     cfg = OmegaConf.merge(cfg, method_cfg.pop("train", {}), {"method": method_cfg}, cli)
     return cfg
 
@@ -112,8 +123,10 @@ def main(argv: list[str]):
     if cfg.dataset != "graphqa":  # the GraphQA phase-1 names stay as they were
         run_name = f"{cfg.dataset}-{run_name}"
     out_dir = os.path.join(cfg.out_root, cfg.model.name, f"{cfg.method.name}_s{cfg.seed}")
+    test_only = cfg.pop("test_only", False)
     os.makedirs(out_dir, exist_ok=True)
-    OmegaConf.save(cfg, os.path.join(out_dir, "config.yaml"))
+    if not test_only:
+        OmegaConf.save(cfg, os.path.join(out_dir, "config.yaml"))
     print(OmegaConf.to_yaml(cfg), flush=True)
 
     set_accelerator_type(cfg.accelerator_type)
@@ -129,8 +142,9 @@ def main(argv: list[str]):
 
     tokenizer = PromptTokenizer(ckpt)
     t0 = time.time()
+    native_eval = cfg.eval.get("native", True)  # false: train only, keep every epoch; evaluated outside (vLLM)
     splits = {k: encode_samples(load_samples(cfg.data[k], cfg.dataset, cfg.data.limit), model.method, tokenizer)
-              for k in ("train", "val", "test")}
+              for k in (("train", "val", "test") if native_eval else ("train",))}
     if cfg.eval.max_seq_len:  # chain-of-thought rows too long for this method's prompt take a coarser trace
         for k in splits:
             splits[k], changed = fit_cot_window(splits[k], model.method, tokenizer, cfg.eval.max_seq_len)
@@ -151,9 +165,28 @@ def main(argv: list[str]):
     wandb.init(project=cfg.wandb.project, group=cfg.wandb.group, name=run_name, job_type="train",
                tags=[cfg.dataset, cfg.model.name, cfg.method.name, cfg.regime], mode=cfg.wandb.mode,
                config=OmegaConf.to_container(cfg, resolve=True) | {"trainable_params": n_trainable,
-                                                                    "method_params": n_method})
+                                                                    "method_params": n_method},
+               id=cfg.wandb.get("id"), resume="must" if cfg.wandb.get("id") else None)
 
     step, best = 0, None
+    if test_only:
+        select = cfg.eval.select_metric
+        for epoch in range(1, cfg.epochs + 1):
+            path = os.path.join(out_dir, f"eval_val_ep{epoch}.json")
+            if not os.path.exists(path):
+                break
+            with open(path) as f:
+                report = json.load(f)
+            step = report["step"]
+            if best is None or report[select] > best[select]:
+                best = {"epoch": epoch, select: report[select]}
+        best["state"] = torch.load(os.path.join(out_dir, f"trainable_ep{best['epoch']}.pt"))
+        epoch = max(int(n[len("trainable_ep"):-3]) for n in os.listdir(out_dir) if n.startswith("trainable_ep"))
+        step = max(step, wandb.run.step)  # W&B rejects steps below the resumed run's last one
+        print(f"test only: best epoch {best['epoch']} ({select}={best[select]:.4f}), last epoch {epoch}", flush=True)
+        cfg.epochs = 0
+        if cfg.eval.test_last_epoch:
+            model.load_state_dict(torch.load(os.path.join(out_dir, f"trainable_ep{epoch}.pt")), strict=False)
     for epoch in range(1, cfg.epochs + 1):
         rng = np.random.default_rng([cfg.seed, epoch])
         t_epoch = time.time()
@@ -181,6 +214,9 @@ def main(argv: list[str]):
                 break
         epoch_time = time.time() - t_epoch
         print(f"epoch {epoch} done in {epoch_time:.0f}s ({step / max(epoch, 1):.0f} steps/epoch)", flush=True)
+        if not native_eval:
+            torch.save(trainable_state(model), os.path.join(out_dir, f"trainable_ep{epoch}.pt"))
+            continue
 
         report = evaluate(cfg, ckpt, model, splits["val"], autocast)
         report |= {"epoch": epoch, "step": step, "epoch_time_s": epoch_time}
@@ -191,9 +227,15 @@ def main(argv: list[str]):
         if best is None or report[select] > best[select]:
             best = {"epoch": epoch, select: report[select], "state": trainable_state(model)}
             torch.save(best["state"], os.path.join(out_dir, "best_trainable.pt"))
+        if cfg.eval.save_every_epoch:
+            torch.save(trainable_state(model), os.path.join(out_dir, f"trainable_ep{epoch}.pt"))
         if cfg.max_steps and step >= cfg.max_steps:
             break
 
+    if not native_eval:
+        wandb.finish()
+        return
+    last = {"epoch": epoch, "state": trainable_state(model)} if cfg.eval.test_last_epoch else None
     model.load_state_dict(best["state"], strict=False)
     report = evaluate(cfg, ckpt, model, splits["test"], autocast) | {"best_epoch": best["epoch"], "step": step}
     with open(os.path.join(out_dir, "eval_test.json"), "w") as f:
@@ -201,6 +243,14 @@ def main(argv: list[str]):
     log_eval("test", report, step)
     wandb.summary.update({"best_epoch": best["epoch"], "test_greedy_acc": report["greedy_acc"],
                           "test_greedy_acc_answerable": report["greedy_acc_answerable"]})
+    if last is not None:  # selection-free test number: the final epoch's weights
+        if last["epoch"] != best["epoch"]:
+            model.load_state_dict(last["state"], strict=False)
+            report = evaluate(cfg, ckpt, model, splits["test"], autocast)
+        report = report | {"epoch": last["epoch"], "best_epoch": best["epoch"], "step": step}
+        with open(os.path.join(out_dir, "eval_test_last.json"), "w") as f:
+            json.dump(report, f, indent=1)
+        wandb.summary.update({"test_last_greedy_acc": report["greedy_acc"]})
     wandb.finish()
 
 
