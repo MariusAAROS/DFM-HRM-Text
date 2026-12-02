@@ -4,7 +4,7 @@ title: Mimir Graph Benchmark - Mimir vs the Baselines (Fair Comparison, Names or
 description: "Is Mimir v1.5 better than the baselines once they get the plan's LR sweep and 3 seeds? Records the fairness runs (Qwen3.5-4B LR sweep, 3 seeds of Mimir E1 and Qwen3.5-4B E1: a tie), the analysis showing Qwen answers from entity names and Mimir from the given facts (anonymised eval), and GLM-5.3's token-cap cut-offs (16k / 32k / 64k, cap-visibility pilot, lenient rescoring)."
 tags: [graphs, mimir, benchmark, sft, lora, qwen, glm, kgqa, clrs, clutrr, anonymisation, seeds, lr-sweep]
 status: draft
-last_updated: 2026-11-24
+last_updated: 2026-12-02
 confidence: high
 ---
 # Mimir Graph Benchmark - Mimir vs the Baselines
@@ -196,8 +196,36 @@ already finished, and every row would need rerunning.
   They are scored 0, like the cut-offs, and are rerun at 64k.
 - At 32k, GLM's lenient macro (0.713) is above every fine-tuned model under the same rule (E3e1 0.665). Its strict macro
   (0.650) is a lower bound: 12.9% of rows are still cut off.
-- **64k rerun of the remaining rows** (`MODE=cut CAP=65536 FROM=t32k`, client timeout 3,600 s) started 2026-11-24.
-  It calls 1,370 named rows (1,229 cut off + 141 errors) and 471 anonymised rows. Results to be added here.
+- **64k rerun of the remaining rows** (`MODE=cut CAP=65536 FROM=t32k`, client timeout 3,600 s), 2026-11-24/25.
+  It called 1,370 named rows (1,229 cut off + 141 errors) and 471 anonymised rows. Reports `named_t64k`, `anon_t64k`;
+  W&B `lzo802gq` (named), `93ub4aan` (anonymised).
+
+**64k: final GLM-5.3 result; the experiment stops here (2026-12-02).** The cap stopped cutting GLM off (1 named row,
+0 anonymised), but 593 named and 336 anonymised rows failed with `InternalServerError: Invalid request`, a server
+outage (see Fails). A retry of those rows was started and then cancelled (~20-24 h of API time for a result that would
+not change the conclusions). The failed rows score 0, so the strict numbers are lower bounds. "Projected" scores each
+failed row at the accuracy of the rerun rows of its dataset that were answered: a rough estimate, not a result.
+
+| | 32k | 64k, failed rows = 0 | 64k projected |
+| --- | --- | --- | --- |
+| named rows without an answer (cut off + failed) | 1,370 (14.3%) | 594 (6.2%; CLRS 18.8%, CWQ 9.5%) | - |
+| named macro, strict / lenient | 0.650 / 0.713 | **0.701 / 0.771** | 0.732 strict |
+| GraphQA / MetaQA / KQA Pro / WebQSP / CLRS / CWQ / CLUTRR (strict) | 0.769 / 0.785 / 0.593 / 0.710 / 0.390 / 0.591 / 0.710 | 0.784 / 0.792 / 0.613 / 0.748 / 0.449 / 0.663 / 0.858 | |
+| anonymised rows without an answer | 471 (25%) | 336 (18%; anonymised CWQ 40%) | - |
+| anonymised macro, strict / lenient | 0.643 / - | 0.671 / 0.703 | 0.737 strict |
+
+- **Even as a lower bound, zero-shot GLM-5.3 now leads every fine-tuned model on the named strict macro:** 0.701
+  against E3e1 0.662, Mimir E1 0.644 ± 0.002, tuned Qwen3.5-4B E1 0.643 ± 0.008. The earlier "fine-tuned Mimir beats
+  GLM" (Results page finding 9) came from cut-off reasoning, not from GLM's answers.
+- **On the anonymised questions the fine-tuned models still lead:** GLM ≤ ~0.74 projected, Mimir E1 0.828, Qwen3.5-4B
+  E1 0.765. GLM's anonymised CWQ (0.405, 0.60 projected) stays far below its named CWQ (0.663), consistent with GLM
+  answering CWQ partly from world knowledge.
+- **Rows cut off at 32k were not intrinsically long.** The 758 of them answered at 64k used a median of 11.8k
+  completion tokens, the same as GLM's typical row (11.9k). Being cut off depended largely on serving noise (see the
+  pilot: 25 of 140 rows that had finished at 16k were cut off on a second 16k run).
+- **Not done:** the final strict score with the 929 failed rows answered, and GLM's named-vs-anonymised drop on the same
+  1,882 questions (compare Mimir −0.045, Qwen −0.114). The anonymised drop cannot be read from these reports: 40% of
+  anonymised CWQ is missing.
 
 **Lenient scoring** (`lenient_score.py`, the same rules for every model; strict stays the main score).
 - A row also counts as right if, after format-only fixes, it matches the gold:
@@ -233,6 +261,13 @@ already finished, and every row would need rerunning.
   record. Take the source from E3e1's report, which has one (same rows, same order: assert it), as the notebook and
   `names_vs_facts.py` do.
 - **The 32k client timeout (600 s) was close:** requests averaged ~340 s. It is raised to 3,600 s for 64k.
+- **The 64k pass lost 929 rows to a server outage** (2026-11-25). Every failure is `InternalServerError: Invalid
+  request` (a 5xx, retried 6 times with back-off before being recorded). The failures form one unbroken block from the
+  ~750th named call and the ~120th anonymised call to the end of the run, with a few successes inside it, so the
+  cause was the server, not the prompts. A one-row probe at 64k worked on 2026-12-02. To retry: move the two reports
+  aside and rerun the same queue (`MODE=cut CAP=65536 FROM=t32k`); `eval_api` retries rows that have an error on
+  restart. A retry ran for a few minutes on 2026-12-02 and was cancelled; it appended 1 answered row to
+  `named_t64k.partial.jsonl`, which is not in the reports.
 - **The container's memory read 95 GB** (cgroup limit 128 GB) while the queue ran. 92 GB of it was file cache from
   loading models (`memory.stat` `file`), which the kernel can reclaim; the processes used 2 GB. Check `anon` vs `file`
   before stopping jobs.
@@ -241,4 +276,5 @@ already finished, and every row would need rerunning.
 
 - GRPO on the tuned Qwen3.5-4B E1 (E3e1's settings), to decide whether Mimir's lead after RL is Mimir's or GRPO's.
 - An LR sweep for Mimir E1 (the comparison above tunes only the baseline).
-- GLM-5.3 at 64k (running); then possibly format examples in its prompt for the answer-shape losses.
+- GLM-5.3: stopped at 64k (2026-12-02). Open if it is picked up again: retry the 929 failed rows, GLM's
+  named-vs-anonymised drop on the same 1,882 questions, format examples in its prompt for the answer-shape losses.

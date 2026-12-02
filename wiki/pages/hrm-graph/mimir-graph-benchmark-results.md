@@ -566,6 +566,9 @@ Val pass@1 / pass@4 / pass@16 (200 questions per dataset, 16 samples, temperatur
    Superseded (2026-11-24): with the cut-off rows rerun at 32k GLM scores 0.650 strict / 0.713 lenient (12.9% still cut
    off), above every fine-tuned model under lenient scoring; see
    [Mimir vs the Baselines](/pages/hrm-graph/mimir-graph-vs-baselines.md#glm-53-token-cap-cut-offs-cap-visibility-pilot-lenient-scoring-2026-11-2324).
+   Superseded again (2026-12-02, final): at 64k GLM scores 0.701 strict / 0.771 lenient with 6.2% of rows lost to a
+   server outage and scored 0, above every fine-tuned model under strict scoring too (E3e1 0.662). The fine-tuned
+   models still lead on the anonymised questions.
 10. **Scoring caveats:** exact answer strings penalise untuned models (CycleCheck above); budget cut-offs count as
     errors; every number is one seed on up to 1,000 rows per file.
 
